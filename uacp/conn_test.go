@@ -541,3 +541,42 @@ func TestHandshakeRefusesAnAcknowledgeBelowTheSpecFloor(t *testing.T) {
 		})
 	}
 }
+
+type dialPreResolver map[string][]net.IPAddr
+
+func (r dialPreResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return r[host], nil
+}
+
+// Dial uses the PreResolver's addresses for a name it knows, in order, so a
+// name that DNS cannot resolve still reaches the server, also when the first
+// address does not answer.
+func TestDialUsesPreResolverAddresses(t *testing.T) {
+	ln, err := Listen(context.Background(), "opc.tcp://127.0.0.1:0", nil)
+	require.NoError(t, err)
+	defer ln.Close()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	accepted := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept(ctx)
+		if err == nil {
+			c.Close()
+		}
+		accepted <- err
+	}()
+
+	d := &Dialer{PreResolver: dialPreResolver{
+		"plc.invalid": {{IP: net.ParseIP("::1")}, {IP: net.ParseIP("127.0.0.1")}},
+	}}
+	c, err := d.Dial(ctx, "opc.tcp://plc.invalid:"+port+"/foo/bar")
+	require.NoError(t, err)
+	defer c.Close()
+	require.Equal(t, "127.0.0.1", c.RemoteAddr().(*net.TCPAddr).IP.String())
+	require.NoError(t, <-accepted)
+}
