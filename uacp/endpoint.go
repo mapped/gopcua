@@ -6,6 +6,7 @@ package uacp
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/url"
 
@@ -17,7 +18,7 @@ const defaultPort = "4840"
 // ResolveEndpoint returns network type, address, and error split from EndpointURL.
 //
 // Expected format of input is "opc.tcp://<addr[:port]/path/to/somewhere"
-func ResolveEndpoint(ctx context.Context, endpoint string) (network string, u *url.URL, err error) {
+func ResolveEndpoint(ctx context.Context, endpoint string, preResolver PreResolver) (network string, u *url.URL, err error) {
 	network, u, err = parseEndpoint(endpoint)
 	if err != nil {
 		return
@@ -28,11 +29,20 @@ func ResolveEndpoint(ctx context.Context, endpoint string) (network string, u *u
 		return
 	}
 
-	var resolver net.Resolver
-
-	addrs, err := resolver.LookupIPAddr(ctx, u.Hostname())
+	// Attempt the pre-resolver first
+	addrs, err := preResolve(ctx, preResolver, u.Hostname())
 	if err != nil {
 		return
+	}
+
+	// If no address was presolved, fall back to the default resolver
+	if len(addrs) == 0 {
+		var resolver net.Resolver
+
+		addrs, err = resolver.LookupIPAddr(ctx, u.Hostname())
+		if err != nil {
+			return
+		}
 	}
 
 	if len(addrs) == 0 {
@@ -68,4 +78,17 @@ func parseEndpoint(endpoint string) (network string, u *url.URL, err error) {
 	u.Host = net.JoinHostPort(u.Hostname(), port)
 
 	return
+}
+
+// preResolve asks preResolver, if set, for the addresses of host. No addresses
+// and no error means it did not resolve host.
+func preResolve(ctx context.Context, preResolver PreResolver, host string) ([]net.IPAddr, error) {
+	if preResolver == nil {
+		return nil, nil
+	}
+	addrs, err := preResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("pre-resolver failed: %w", err)
+	}
+	return addrs, nil
 }
