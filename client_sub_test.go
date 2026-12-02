@@ -436,6 +436,7 @@ func TestPublishRetriesServiceFault(t *testing.T) {
 	require.NoError(t, err)
 	c.publishFaultBackoffMin = time.Millisecond
 	c.publishFaultBackoffMax = 4 * time.Millisecond
+	drainWake(c)
 
 	var fault error = ua.StatusBadResourceUnavailable
 	c.sendPublishFunc = func(ctx context.Context) (*ua.PublishResponse, error) {
@@ -459,4 +460,41 @@ func TestPublishRetriesServiceFault(t *testing.T) {
 	}
 	require.NoError(t, c.publish(ctx))
 	require.Zero(t, c.publishFaultBackoff, "a good Publish resets the backoff")
+}
+
+// A reconnect resumes the publish loop through wake; a Publish waiting out a
+// fault backoff must not hold the restored session's notifications back.
+func TestPublishFaultBackoffEndsOnWake(t *testing.T) {
+	c, err := NewClient("opc.tcp://example.com:4840")
+	require.NoError(t, err)
+	c.publishFaultBackoffMin = time.Hour
+	c.publishFaultBackoffMax = time.Hour
+	drainWake(c)
+	c.sendPublishFunc = func(ctx context.Context) (*ua.PublishResponse, error) {
+		return nil, ua.StatusBadResourceUnavailable
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.publish(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	c.resumeSubscriptions(context.Background())
+
+	select {
+	case err := <-done:
+		done <- err
+		require.NoError(t, err)
+		require.Zero(t, c.publishFaultBackoff, "a wake starts the backoff over")
+	case <-time.After(5 * time.Second):
+		t.Fatal("publish kept waiting out its backoff after a wake")
+	}
+}
+
+// drainWake drops the wake-up NewClient leaves queued, which the publish loop
+// would consume on its first pass.
+func drainWake(c *Client) {
+	select {
+	case <-c.wakech:
+	default:
+	}
 }

@@ -555,6 +555,10 @@ func (c *Client) publish(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(c.publishFaultBackoff):
+		case <-c.wakech:
+			// A pause or a resume (after a reconnect: a new session) ends
+			// the wait; the loop re-checks publishPaused next.
+			c.publishFaultBackoff = 0
 		}
 		return nil
 
