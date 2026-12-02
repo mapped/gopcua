@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gopcua/opcua/ua"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -79,6 +80,40 @@ func TestSubscriptionIdentityDuringRecreate(t *testing.T) {
 	<-done
 	require.Positive(t, reads.Load())
 	require.Equal(t, uint32(1001), sub.ID())
+}
+
+// TestNotifySubscriptionKeepsPublishedIDDuringRecreate delivers a Publish
+// response while a reconnect recreates the subscription: the notification
+// carries the ID it was published for, not the replacement's.
+func TestNotifySubscriptionKeepsPublishedIDDuringRecreate(t *testing.T) {
+	var nextID atomic.Uint32
+	nextID.Store(1)
+	stub := &stubClient{send: func(req ua.Request, h func(ua.Response) error) error {
+		if _, ok := req.(*ua.CreateSubscriptionRequest); !ok {
+			return ua.StatusBadServiceUnsupported
+		}
+		return h(&ua.CreateSubscriptionResponse{ResponseHeader: &ua.ResponseHeader{}, SubscriptionID: nextID.Add(1)})
+	}}
+	sub := newSubscriptionWithItems(stub)
+	notifs := make(chan *PublishNotificationData, 100)
+	sub.Notifs = notifs
+	ctx := context.Background()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			assert.NoError(t, sub.recreate_create(ctx))
+		}
+	}()
+	c := &Client{}
+	notif := &ua.NotificationMessage{NotificationData: []*ua.ExtensionObject{ua.NewExtensionObject(&ua.DataChangeNotification{})}}
+	for range 100 {
+		c.notifySubscription(ctx, sub, 1, notif)
+		require.Equal(t, uint32(1), (<-notifs).SubscriptionID)
+	}
+	<-done
+	require.Equal(t, uint32(101), sub.ID())
 }
 
 func BenchmarkUnmonitorItems(b *testing.B) {
