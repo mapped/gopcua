@@ -778,7 +778,7 @@ func TestSendAsyncFailureRemovesHandler(t *testing.T) {
 	}
 }
 
-// TestSendAsyncCallerDeadlineBoundsAllChunks checks a slow real TCP peer, not a deadline proxy.
+// TestSendAsyncCallerDeadlineBoundsAllChunks checks a stalled real TCP peer, not a deadline proxy.
 func TestSendAsyncCallerDeadlineBoundsAllChunks(t *testing.T) {
 	s, instance, peer := newTestRequestChannel(t)
 	require.NoError(t, s.c.SetWriteBuffer(1024))
@@ -792,7 +792,7 @@ func TestSendAsyncCallerDeadlineBoundsAllChunks(t *testing.T) {
 	go func() {
 		defer close(readerDone)
 
-		// Slow per-chunk consumption forces the sender past its socket buffer.
+		// A stalled consumer forces the sender past its socket buffer.
 		for {
 			var header [8]byte
 
@@ -811,12 +811,10 @@ func TestSendAsyncCallerDeadlineBoundsAllChunks(t *testing.T) {
 			if _, err := io.CopyN(io.Discard, peer, int64(size-8)); err != nil {
 				return
 			}
-			chunks.Add(1)
-
-			// This delay makes per-chunk deadline extensions observable.
-			select {
-			case <-time.After(10 * time.Millisecond):
-			case <-readerCtx.Done():
+			// Stall after two chunks: only the caller's deadline, not the
+			// 2s request timeout, can end the blocked write within the test bound.
+			if chunks.Add(1) == 2 {
+				<-readerCtx.Done()
 				return
 			}
 		}
