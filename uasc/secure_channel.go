@@ -171,6 +171,10 @@ type SecureChannel struct {
 	// time returns the current time. When not set it defaults to time.Now().
 	time func() time.Time
 
+	// writeDeadline sets the write deadline of c. When not set it defaults to
+	// c.SetWriteDeadline; tests use it to observe or fail the deadline setup.
+	writeDeadline func(time.Time) error
+
 	// closing is channel used to indicate to go routines that the secure channel is closing
 	closing      chan struct{}
 	disconnected chan struct{}
@@ -1361,7 +1365,7 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 		}
 
 		// Check deadline setup rather than silently attempting an unbounded write.
-		if err := s.c.SetWriteDeadline(deadline); err != nil {
+		if err := s.setWriteDeadline(deadline); err != nil {
 			cleanupHandler()
 			return nil, err
 		}
@@ -1369,7 +1373,7 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 		// Always clear the write deadline, including on a failed chunk send.
 		var n int
 		n, err = s.c.Write(chunk)
-		clearErr := s.c.SetWriteDeadline(time.Time{})
+		clearErr := s.setWriteDeadline(time.Time{})
 
 		// Preserve the write failure if resetting the deadline also fails.
 		if err != nil {
@@ -1578,6 +1582,13 @@ func (s *SecureChannel) close() error {
 	}
 
 	return io.EOF
+}
+
+func (s *SecureChannel) setWriteDeadline(t time.Time) error {
+	if s.writeDeadline != nil {
+		return s.writeDeadline(t)
+	}
+	return s.c.SetWriteDeadline(t)
 }
 
 func (s *SecureChannel) timeNow() time.Time {
