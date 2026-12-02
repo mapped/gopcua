@@ -424,3 +424,39 @@ func TestMonitorSubscriptionsSnapshotsStateBeforePublish(t *testing.T) {
 	require.False(t, c.publishPaused.Load(),
 		"self-pause overwrote a resume that landed during the publish")
 }
+
+// TestPublishRetriesServiceFault checks that a Publish the server answers
+// with a ServiceFault that leaves the channel and the session usable does not
+// park the publish loop. uasc hands such a fault only to the request, not to
+// the reconnect monitor, so nothing would resume a parked loop: the client
+// would stay Connected while its subscriptions go silent. A channel-level
+// fault still pauses the loop, since the reconnect resumes it.
+func TestPublishRetriesServiceFault(t *testing.T) {
+	c, err := NewClient("opc.tcp://example.com:4840")
+	require.NoError(t, err)
+	c.publishFaultBackoffMin = time.Millisecond
+	c.publishFaultBackoffMax = 4 * time.Millisecond
+
+	var fault error = ua.StatusBadResourceUnavailable
+	c.sendPublishFunc = func(ctx context.Context) (*ua.PublishResponse, error) {
+		return nil, fault
+	}
+
+	ctx := context.Background()
+	for _, want := range []time.Duration{time.Millisecond, 2 * time.Millisecond, 4 * time.Millisecond, 4 * time.Millisecond} {
+		require.NoError(t, c.publish(ctx), "a service fault must not pause the loop")
+		require.Equal(t, want, c.publishFaultBackoff, "the backoff doubles up to its cap")
+	}
+
+	fault = ua.StatusBadSessionIDInvalid
+	require.ErrorIs(t, c.publish(ctx), ua.StatusBadSessionIDInvalid, "a lost session still pauses the loop")
+
+	fault = ua.StatusBadSecureChannelIDInvalid
+	require.ErrorIs(t, c.publish(ctx), ua.StatusBadSecureChannelIDInvalid, "a lost channel still pauses the loop")
+
+	c.sendPublishFunc = func(ctx context.Context) (*ua.PublishResponse, error) {
+		return &ua.PublishResponse{ResponseHeader: &ua.ResponseHeader{}}, nil
+	}
+	require.NoError(t, c.publish(ctx))
+	require.Zero(t, c.publishFaultBackoff, "a good Publish resets the backoff")
+}
