@@ -193,14 +193,14 @@ func (s *Subscription) Monitor(ctx context.Context, ts ua.TimestampsToReturn, it
 
 	// Part 4 requires one result in request order for each requested item.
 	if len(res.Results) != len(items) {
-		return nil, errors.Errorf("monitor returned %d results for %d items", len(res.Results), len(items))
+		return nil, s.deleteUnreportedItems(ctx, res, errors.Errorf("monitor returned %d results for %d items", len(res.Results), len(items)))
 	}
 
 	// Reject nil entries before an earlier valid entry can change the item map.
 	for i, result := range res.Results {
 		// A nil result cannot provide status or a server-assigned item identity.
 		if result == nil {
-			return nil, errors.Errorf("monitor returned nil result at index %d", i)
+			return nil, s.deleteUnreportedItems(ctx, res, errors.Errorf("monitor returned nil result at index %d", i))
 		}
 	}
 
@@ -223,6 +223,46 @@ func (s *Subscription) Monitor(ctx context.Context, ts ua.TimestampsToReturn, it
 		}
 	}
 	return res, nil
+}
+
+// deleteUnreportedItems deletes on the server the items a malformed
+// CreateMonitoredItems reply reports as created. Monitor returns an error for
+// such a reply and keeps none of its items, so a caller that retries would
+// otherwise leave these behind on the server as duplicates. An ID the
+// subscription already monitors is left alone. Items the server created but
+// did not report cannot be found and stay until the subscription is deleted.
+// It returns cause, joined with the cleanup error when the cleanup failed.
+func (s *Subscription) deleteUnreportedItems(ctx context.Context, res *ua.CreateMonitoredItemsResponse, cause error) error {
+	seen := make(map[uint32]bool)
+	var ids []uint32
+	s.itemsMu.Lock()
+	for _, result := range res.Results {
+		if result == nil || result.StatusCode != ua.StatusOK || seen[result.MonitoredItemID] {
+			continue
+		}
+		seen[result.MonitoredItemID] = true
+		if _, known := s.items[result.MonitoredItemID]; known {
+			continue
+		}
+		ids = append(ids, result.MonitoredItemID)
+	}
+	s.itemsMu.Unlock()
+	if len(ids) == 0 {
+		return cause
+	}
+
+	req := &ua.DeleteMonitoredItemsRequest{
+		SubscriptionID:   s.ID(),
+		MonitoredItemIDs: ids,
+	}
+	var dres *ua.DeleteMonitoredItemsResponse
+	err := s.c.Send(ctx, req, func(v ua.Response) error {
+		return safeAssign(v, &dres)
+	})
+	if err != nil {
+		return errors.Join(cause, errors.Errorf("deleting the %d monitored items it reported: %w", len(ids), err))
+	}
+	return cause
 }
 
 func (s *Subscription) Unmonitor(ctx context.Context, monitoredItemIDs ...uint32) (*ua.DeleteMonitoredItemsResponse, error) {
