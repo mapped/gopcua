@@ -622,7 +622,10 @@ func (s *SecureChannel) hasHandler(reqID uint32) bool {
 func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 	// read a full message from the underlying conn.
 	b, err := s.c.Receive()
-	if err == io.EOF || (err == nil && len(b) == 0) {
+	// A connection closed on our side (see abortPartialMessage) ends like
+	// one the peer closed: every later read fails at once, and the dispatcher
+	// stops only on io.EOF.
+	if err == io.EOF || errors.Is(err, net.ErrClosed) || (err == nil && len(b) == 0) {
 		return nil, io.EOF
 	}
 	// do not wrap this error since it hides conn error
@@ -1369,9 +1372,10 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	}
 
 	// Once part of the message is on the wire, a failure leaves the peer
-	// waiting for the rest: the next message would be read as its
-	// continuation. Close the connection then, so the reconnect path takes
-	// over instead of reusing a connection whose framing is broken.
+	// waiting for the rest: after a chunk cut off mid-write it reads the
+	// next message's bytes as the rest of the chunk, after whole chunks it
+	// keeps an unfinished message. Close the connection then, so the
+	// reconnect path takes over instead of reusing it.
 	fail := func(written bool, err error) (<-chan *MessageBody, error) {
 		cleanupHandler()
 		if written {
@@ -1629,9 +1633,9 @@ func (s *SecureChannel) close() error {
 }
 
 // abortPartialMessage closes the connection after a failure left part of
-// a message on the wire. The peer would read the next message as the rest of
-// this one, so the connection cannot be reused; closing it ends the receive
-// loop and hands over to the reconnect path.
+// a message on the wire, which the peer would otherwise wait to complete
+// (see sendAsyncWithTimeout). Closing it ends the receive loop (readChunk
+// reports it as io.EOF) and hands over to the reconnect path.
 func (s *SecureChannel) abortPartialMessage(reqID uint32, cause error) {
 	debug.Printf("uasc %d/%d: closing the connection after a partial message: %v", s.c.ID(), reqID, cause)
 	_ = s.c.Close()
