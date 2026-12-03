@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -894,29 +895,38 @@ func TestSendAsyncPartialMessageClosesConnection(t *testing.T) {
 	}
 
 	// The write deadline expires while a chunk larger than the socket
-	// buffers is only partly written: the peer does not read.
+	// buffers is only partly written: the peer reads one byte, which proves
+	// the write has started, and then stops reading.
 	t.Run("deadline mid-chunk", func(t *testing.T) {
 		s, instance, peer := newTestRequestChannel(t)
 		require.NoError(t, s.c.SetWriteBuffer(4096))
 		require.NoError(t, peer.SetReadBuffer(4096))
 		instance.maxBodySize = 16 << 20
-		s.writeDeadline = func(d time.Time) error {
-			if !d.IsZero() {
-				d = time.Now().Add(100 * time.Millisecond)
-			}
-			return s.c.SetWriteDeadline(d)
-		}
 
-		response, err := s.sendAsyncWithTimeout(context.Background(), bigWrite(8<<20), 42, instance, nil, true, time.Second)
+		var wg sync.WaitGroup
+		// Closing the connection ends the peer's read if nothing was written.
+		defer func() { _ = s.c.Close(); wg.Wait() }()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			first := make([]byte, 1)
+			if _, err := io.ReadFull(peer, first); err != nil {
+				return // the send failed before writing; the assertions below report it
+			}
+			_ = s.c.SetWriteDeadline(time.Now())
+		}()
+
+		// The request timeout stays far off, so only the expiry above ends the write.
+		response, err := s.sendAsyncWithTimeout(context.Background(), bigWrite(8<<20), 42, instance, nil, true, time.Minute)
 		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 		require.Nil(t, response)
 		require.Empty(t, s.handlers)
 		require.ErrorIs(t, s.c.Close(), io.EOF, "the connection must already be closed")
 
+		wg.Wait()
 		written, err := io.ReadAll(peer)
 		require.NoError(t, err)
-		require.NotEmpty(t, written, "part of the chunk must have been written")
-		require.Less(t, len(written), 8<<20, "the chunk must have been cut off")
+		require.Less(t, 1+len(written), 8<<20, "the chunk must have been cut off")
 	})
 
 	// The caller's context ends after the first of several chunks.
