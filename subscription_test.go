@@ -2,6 +2,7 @@ package opcua
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -427,4 +428,98 @@ func TestCancelRejectsMalformedDeleteSubscriptionsResponse(t *testing.T) {
 
 		require.Equal(t, ua.StatusBadSubscriptionIDInvalid, sub.Cancel(context.Background()))
 	})
+}
+
+// fakeItemServer keeps the monitored items a server holds for one
+// subscription. Its CreateMonitoredItems reply drops the last result once
+// while short is set, after it created every requested item.
+type fakeItemServer struct {
+	mu     sync.Mutex
+	nextID uint32
+	live   map[uint32]bool
+	short  bool
+}
+
+func (f *fakeItemServer) send(req ua.Request, h func(ua.Response) error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch r := req.(type) {
+	case *ua.CreateMonitoredItemsRequest:
+		res := &ua.CreateMonitoredItemsResponse{ResponseHeader: &ua.ResponseHeader{}}
+		for range r.ItemsToCreate {
+			f.nextID++
+			f.live[f.nextID] = true
+			res.Results = append(res.Results, &ua.MonitoredItemCreateResult{MonitoredItemID: f.nextID})
+		}
+		if f.short {
+			f.short = false
+			res.Results = res.Results[:len(res.Results)-1]
+		}
+		return h(res)
+	case *ua.DeleteMonitoredItemsRequest:
+		res := &ua.DeleteMonitoredItemsResponse{ResponseHeader: &ua.ResponseHeader{}}
+		for _, id := range r.MonitoredItemIDs {
+			status := ua.StatusOK
+			if !f.live[id] {
+				status = ua.StatusBadMonitoredItemIDInvalid
+			}
+			delete(f.live, id)
+			res.Results = append(res.Results, status)
+		}
+		return h(res)
+	default:
+		return ua.StatusBadServiceUnsupported
+	}
+}
+
+// A short CreateMonitoredItems reply fails Monitor. The items it reports as
+// created are deleted on the server before Monitor returns, so the caller's
+// retry does not leave them behind as duplicates, and an item the subscription
+// already monitors is never part of that cleanup.
+func TestMonitorShortReplyDeletesReportedItems(t *testing.T) {
+	srv := &fakeItemServer{live: map[uint32]bool{1: true}, nextID: 1}
+	stub := &stubClient{send: srv.send}
+	sub := newSubscriptionWithItems(stub, ua.NewNumericNodeID(1, 1))
+	requests := []*ua.MonitoredItemCreateRequest{
+		NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(1, 2), ua.AttributeIDValue, 2),
+		NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(1, 3), ua.AttributeIDValue, 3),
+		NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(1, 4), ua.AttributeIDValue, 4),
+	}
+
+	srv.short = true
+	_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, requests...)
+	require.Error(t, err)
+
+	// Only the item the server did not report (ID 4) is left behind; the
+	// subscription's own item 1 is untouched.
+	require.Equal(t, map[uint32]bool{1: true, 4: true}, srv.live)
+
+	_, err = sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, requests...)
+	require.NoError(t, err)
+	require.Len(t, srv.live, 5, "the retry adds exactly the three requested items")
+	require.Len(t, sub.items, 4)
+}
+
+// A reply that reports an ID the subscription already monitors must not get
+// that item deleted by the cleanup.
+func TestMonitorMalformedReplyKeepsKnownItems(t *testing.T) {
+	var deleted [][]uint32
+	stub := &stubClient{send: func(req ua.Request, h func(ua.Response) error) error {
+		switch r := req.(type) {
+		case *ua.CreateMonitoredItemsRequest:
+			return h(&ua.CreateMonitoredItemsResponse{ResponseHeader: &ua.ResponseHeader{}, Results: []*ua.MonitoredItemCreateResult{{MonitoredItemID: 1}, nil}})
+		case *ua.DeleteMonitoredItemsRequest:
+			deleted = append(deleted, r.MonitoredItemIDs)
+			return h(&ua.DeleteMonitoredItemsResponse{ResponseHeader: &ua.ResponseHeader{}, Results: make([]ua.StatusCode, len(r.MonitoredItemIDs))})
+		default:
+			return ua.StatusBadServiceUnsupported
+		}
+	}}
+	sub := newSubscriptionWithItems(stub, ua.NewNumericNodeID(1, 1))
+	_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth,
+		NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(1, 2), ua.AttributeIDValue, 2),
+		NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(1, 3), ua.AttributeIDValue, 3))
+	require.Error(t, err)
+	require.Empty(t, deleted)
+	require.Contains(t, sub.items, uint32(1))
 }
