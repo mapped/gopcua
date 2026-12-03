@@ -114,3 +114,24 @@ func TestReadChunkReturnsAMessageTooLargeError(t *testing.T) {
 	require.NotErrorIs(t, err, io.EOF, "an oversized chunk is not an end of stream")
 	require.Contains(t, err.Error(), "message too large")
 }
+
+// TestReadChunkReportsALocallyClosedConnectionAsEOF checks a connection closed
+// on our side (after a message was cut off on the wire) ends the receive loop
+// like a closed peer: a closed TCPConn fails every read at once with
+// net.ErrClosed, which the dispatcher would otherwise retry without end.
+func TestReadChunkReportsALocallyClosedConnectionAsEOF(t *testing.T) {
+	serverTCP, clientTCP := newTestTCPConnPair(t)
+	defer serverTCP.Close()
+
+	conn, err := uacp.NewConn(clientTCP, nil)
+	require.NoError(t, err)
+	s, err := NewSecureChannel("opc.tcp://localhost", conn, &Config{
+		SecurityPolicyURI: ua.SecurityPolicyURINone,
+		SecurityMode:      ua.MessageSecurityModeNone,
+	}, make(chan error, 1))
+	require.NoError(t, err)
+
+	require.NoError(t, conn.Close())
+	_, err = s.readChunk()
+	require.Equal(t, io.EOF, err)
+}
