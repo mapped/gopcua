@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uacp"
@@ -134,4 +135,43 @@ func TestReadChunkReportsALocallyClosedConnectionAsEOF(t *testing.T) {
 	require.NoError(t, conn.Close())
 	_, err = s.readChunk()
 	require.Equal(t, io.EOF, err)
+}
+
+// TestDispatcherMarksDisconnectedBeforeReportingEOF checks that the channel
+// is marked disconnected before its io.EOF reaches the error channel, so a
+// client monitor that drops the report still sees the channel gone. The old
+// order (report, then mark) left only a short window, which this check
+// catches only when the scheduler runs the test before the dispatcher's
+// deferred close.
+func TestDispatcherMarksDisconnectedBeforeReportingEOF(t *testing.T) {
+	serverTCP, clientTCP := newTestTCPConnPair(t)
+
+	conn, err := uacp.NewConn(clientTCP, nil)
+	require.NoError(t, err)
+	errCh := make(chan error, 1)
+	s, err := NewSecureChannel("opc.tcp://localhost", conn, &Config{
+		SecurityPolicyURI: ua.SecurityPolicyURINone,
+		SecurityMode:      ua.MessageSecurityModeNone,
+	}, errCh)
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.dispatcher()
+	}()
+	defer func() { <-done }()
+
+	require.NoError(t, serverTCP.Close())
+	select {
+	case err := <-errCh:
+		require.Equal(t, io.EOF, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no io.EOF reported")
+	}
+	select {
+	case <-s.Disconnected():
+	default:
+		t.Fatal("io.EOF was reported before the channel was marked disconnected")
+	}
 }
