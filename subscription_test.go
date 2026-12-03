@@ -581,6 +581,40 @@ func TestMonitorShortReplyCleanup(t *testing.T) {
 		require.Empty(t, *deletes)
 	})
 
+	// A server restart can give the replacement the old numeric ID: the
+	// recreation generation still tells them apart.
+	t.Run("subscription recreated under the same ID", func(t *testing.T) {
+		var sub *Subscription
+		stub, deletes := shortReplyStub(ua.StatusOK, func() {
+			sub.paramsMu.Lock()
+			sub.generation++
+			sub.paramsMu.Unlock()
+		})
+		sub = newSubscriptionWithItems(stub)
+
+		_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, threeItemRequests()...)
+		require.ErrorContains(t, err, "was recreated")
+		require.Empty(t, *deletes)
+	})
+
+	// No recreation can start while the cleanup's delete is in flight.
+	t.Run("delete holds off a recreation", func(t *testing.T) {
+		var sub *Subscription
+		stub, deletes := shortReplyStub(ua.StatusOK, nil)
+		send := stub.send
+		stub.send = func(req ua.Request, h func(ua.Response) error) error {
+			if _, ok := req.(*ua.DeleteMonitoredItemsRequest); ok {
+				require.False(t, sub.recreateMu.TryLock(), "a recreation could start during the delete")
+			}
+			return send(req, h)
+		}
+		sub = newSubscriptionWithItems(stub)
+
+		_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, threeItemRequests()...)
+		require.Error(t, err)
+		require.Len(t, *deletes, 1)
+	})
+
 	// The caller's context ending must not keep the reported items alive.
 	t.Run("caller context done", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
