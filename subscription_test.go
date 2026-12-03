@@ -523,3 +523,93 @@ func TestMonitorMalformedReplyKeepsKnownItems(t *testing.T) {
 	require.Empty(t, deleted)
 	require.Contains(t, sub.items, uint32(1))
 }
+
+// shortReplyStub answers CreateMonitoredItems with one result too few (IDs
+// from 100 up) and records every DeleteMonitoredItems request it gets,
+// answering each item with deleteStatus.
+func shortReplyStub(deleteStatus ua.StatusCode, onCreate func()) (*stubClient, *[]*ua.DeleteMonitoredItemsRequest) {
+	var deletes []*ua.DeleteMonitoredItemsRequest
+	stub := &stubClient{}
+	stub.send = func(req ua.Request, h func(ua.Response) error) error {
+		switch r := req.(type) {
+		case *ua.CreateMonitoredItemsRequest:
+			if onCreate != nil {
+				onCreate()
+			}
+			res := &ua.CreateMonitoredItemsResponse{ResponseHeader: &ua.ResponseHeader{}}
+			for i := range r.ItemsToCreate[1:] {
+				res.Results = append(res.Results, &ua.MonitoredItemCreateResult{MonitoredItemID: uint32(100 + i)})
+			}
+			return h(res)
+		case *ua.DeleteMonitoredItemsRequest:
+			deletes = append(deletes, r)
+			res := &ua.DeleteMonitoredItemsResponse{ResponseHeader: &ua.ResponseHeader{}}
+			for range r.MonitoredItemIDs {
+				res.Results = append(res.Results, deleteStatus)
+			}
+			return h(res)
+		default:
+			return ua.StatusBadServiceUnsupported
+		}
+	}
+	return stub, &deletes
+}
+
+func threeItemRequests() []*ua.MonitoredItemCreateRequest {
+	return []*ua.MonitoredItemCreateRequest{
+		NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(1, 2), ua.AttributeIDValue, 2),
+		NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(1, 3), ua.AttributeIDValue, 3),
+		NewMonitoredItemCreateRequestWithDefaults(ua.NewNumericNodeID(1, 4), ua.AttributeIDValue, 4),
+	}
+}
+
+func TestMonitorShortReplyCleanup(t *testing.T) {
+	// A reconnect that recreated the subscription while the reply was on its
+	// way removed the old items with it; the reported IDs may now name
+	// restored items of the replacement, so nothing is deleted.
+	t.Run("subscription recreated meanwhile", func(t *testing.T) {
+		var sub *Subscription
+		stub, deletes := shortReplyStub(ua.StatusOK, func() {
+			sub.paramsMu.Lock()
+			sub.SubscriptionID = 2
+			sub.paramsMu.Unlock()
+		})
+		sub = newSubscriptionWithItems(stub)
+
+		_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, threeItemRequests()...)
+		require.ErrorContains(t, err, "was recreated")
+		require.Empty(t, *deletes)
+	})
+
+	// The caller's context ending must not keep the reported items alive.
+	t.Run("caller context done", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		stub, deletes := shortReplyStub(ua.StatusOK, cancel)
+		sub := newSubscriptionWithItems(stub)
+
+		_, err := sub.Monitor(ctx, ua.TimestampsToReturnBoth, threeItemRequests()...)
+		require.Error(t, err)
+		require.Len(t, *deletes, 1)
+		require.Equal(t, []uint32{100, 101}, (*deletes)[0].MonitoredItemIDs)
+		require.Equal(t, uint32(1), (*deletes)[0].SubscriptionID)
+	})
+
+	// An item the server refuses to delete is reported, not hidden.
+	t.Run("server keeps an item", func(t *testing.T) {
+		stub, _ := shortReplyStub(ua.StatusBadTooManyOperations, nil)
+		sub := newSubscriptionWithItems(stub)
+
+		_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, threeItemRequests()...)
+		require.ErrorContains(t, err, "kept monitored items [100 101]")
+	})
+
+	// An item the server no longer holds is what the delete wanted.
+	t.Run("item already gone", func(t *testing.T) {
+		stub, _ := shortReplyStub(ua.StatusBadMonitoredItemIDInvalid, nil)
+		sub := newSubscriptionWithItems(stub)
+
+		_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, threeItemRequests()...)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "kept")
+	})
+}
