@@ -193,14 +193,14 @@ func (s *Subscription) Monitor(ctx context.Context, ts ua.TimestampsToReturn, it
 
 	// Part 4 requires one result in request order for each requested item.
 	if len(res.Results) != len(items) {
-		return nil, s.deleteUnreportedItems(ctx, res, errors.Errorf("monitor returned %d results for %d items", len(res.Results), len(items)))
+		return nil, s.deleteUnreportedItems(ctx, req.SubscriptionID, res, errors.Errorf("monitor returned %d results for %d items", len(res.Results), len(items)))
 	}
 
 	// Reject nil entries before an earlier valid entry can change the item map.
 	for i, result := range res.Results {
 		// A nil result cannot provide status or a server-assigned item identity.
 		if result == nil {
-			return nil, s.deleteUnreportedItems(ctx, res, errors.Errorf("monitor returned nil result at index %d", i))
+			return nil, s.deleteUnreportedItems(ctx, req.SubscriptionID, res, errors.Errorf("monitor returned nil result at index %d", i))
 		}
 	}
 
@@ -228,11 +228,17 @@ func (s *Subscription) Monitor(ctx context.Context, ts ua.TimestampsToReturn, it
 // deleteUnreportedItems deletes on the server the items a malformed
 // CreateMonitoredItems reply reports as created. Monitor returns an error for
 // such a reply and keeps none of its items, so a caller that retries would
-// otherwise leave these behind on the server as duplicates. An ID the
-// subscription already monitors is left alone. Items the server created but
-// did not report cannot be found and stay until the subscription is deleted.
-// It returns cause, joined with the cleanup error when the cleanup failed.
-func (s *Subscription) deleteUnreportedItems(ctx context.Context, res *ua.CreateMonitoredItemsResponse, cause error) error {
+// otherwise leave these behind on the server as duplicates. subID is the
+// subscription the items were created on: when a reconnect has recreated the
+// subscription since, its old items are gone with it and an ID in the reply
+// may belong to a restored item, so nothing is deleted. An ID the subscription
+// already monitors is left alone too. Items the server created but did not
+// report cannot be found and stay until the subscription is deleted.
+//
+// The delete gets its own request timeout, so a caller whose context expired
+// with the reply still has the items removed. It returns cause, joined with
+// an error when the cleanup failed or the server kept some of the items.
+func (s *Subscription) deleteUnreportedItems(ctx context.Context, subID uint32, res *ua.CreateMonitoredItemsResponse, cause error) error {
 	seen := make(map[uint32]bool)
 	var ids []uint32
 	s.itemsMu.Lock()
@@ -250,9 +256,14 @@ func (s *Subscription) deleteUnreportedItems(ctx context.Context, res *ua.Create
 	if len(ids) == 0 {
 		return cause
 	}
+	if id := s.ID(); id != subID {
+		return errors.Join(cause, errors.Errorf("subscription %d was recreated as %d: not deleting the %d monitored items the reply reported", subID, id, len(ids)))
+	}
 
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.c.RequestTimeout())
+	defer cancel()
 	req := &ua.DeleteMonitoredItemsRequest{
-		SubscriptionID:   s.ID(),
+		SubscriptionID:   subID,
 		MonitoredItemIDs: ids,
 	}
 	var dres *ua.DeleteMonitoredItemsResponse
@@ -260,7 +271,20 @@ func (s *Subscription) deleteUnreportedItems(ctx context.Context, res *ua.Create
 		return safeAssign(v, &dres)
 	})
 	if err != nil {
-		return errors.Join(cause, errors.Errorf("deleting the %d monitored items it reported: %w", len(ids), err))
+		return errors.Join(cause, errors.Errorf("deleting the %d monitored items the reply reported: %w", len(ids), err))
+	}
+	if dres == nil || len(dres.Results) != len(ids) {
+		return errors.Join(cause, errors.Errorf("deleting the %d monitored items the reply reported: malformed reply", len(ids)))
+	}
+	var kept []uint32
+	for i, status := range dres.Results {
+		// Bad_MonitoredItemIdInvalid: the server does not hold the item, which is what the delete is for.
+		if status != ua.StatusOK && status != ua.StatusBadMonitoredItemIDInvalid {
+			kept = append(kept, ids[i])
+		}
+	}
+	if len(kept) > 0 {
+		return errors.Join(cause, errors.Errorf("the server kept monitored items %v the reply reported", kept))
 	}
 	return cause
 }
