@@ -439,7 +439,7 @@ func TestSubscriptionMonitorRejectsShortResults(t *testing.T) {
 	t.Run("shorter than the items", func(t *testing.T) {
 		sub := &Subscription{SubscriptionID: 1, c: &stubClient{send: shortResults}, items: map[uint32]*monitoredItem{}}
 		_, err := sub.Monitor(context.Background(), ua.TimestampsToReturnBoth, items...)
-		require.Equal(t, ua.StatusBadUnknownResponse, err)
+		require.ErrorIs(t, err, ua.StatusBadUnknownResponse)
 	})
 }
 
